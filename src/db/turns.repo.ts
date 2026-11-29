@@ -55,9 +55,26 @@ export class TurnsRepo {
     return rows.map((row) => ({ idx: row.idx, startedAt: row.started_at }));
   }
 
+  hasSession(idx: number): boolean {
+    return this.db.prepare('SELECT 1 FROM sessions WHERE idx = ?').get(idx) !== undefined;
+  }
+
   latestSession(): number | undefined {
     const row = this.db.prepare('SELECT max(idx) AS idx FROM sessions').get() as { idx: number | null };
     return row.idx ?? undefined;
+  }
+
+  all(): TurnRow[] {
+    const rows = this.db.prepare('SELECT * FROM turns ORDER BY session_idx, idx').all() as RawRow[];
+    return rows.map(toRow);
+  }
+
+  // Physical redaction: text nulled. Returns ids changed.
+  redactByIds(ids: readonly number[], atSession: number): number[] {
+    const stmt = this.db.prepare('UPDATE turns SET text = NULL, redacted_at = ? WHERE id = ? AND redacted_at IS NULL');
+    const redacted: number[] = [];
+    for (const id of ids) if (stmt.run(atSession, id).changes > 0) redacted.push(id);
+    return redacted;
   }
 
   // Ids of non-redacted turns whose text contains any needle, case-insensitive.

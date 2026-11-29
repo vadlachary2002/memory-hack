@@ -144,11 +144,18 @@ export class FactsRepo {
     return rows.map(toRow);
   }
 
-  // Durable, non-erased rows valid at asOf (open rows when asOf is omitted) tagged with any of the domains.
-  byDomains(domains: readonly Domain[], asOf?: number): FactRow[] {
+  // Durable, non-erased rows tagged with any of the domains. By default only rows valid at asOf
+  // (open rows when asOf is omitted); includeClosed adds rows that have ended, for questions about the past.
+  byDomains(domains: readonly Domain[], asOf?: number, includeClosed = false): FactRow[] {
     if (domains.length === 0) return [];
     const placeholders = domains.map(() => '?').join(', ');
-    const validity = asOf === undefined ? 'valid_to IS NULL' : 'valid_from <= @asOf AND (valid_to IS NULL OR valid_to > @asOf)';
+    const validity = includeClosed
+      ? asOf === undefined
+        ? '1 = 1'
+        : 'valid_from <= @asOf'
+      : asOf === undefined
+        ? 'valid_to IS NULL'
+        : 'valid_from <= @asOf AND (valid_to IS NULL OR valid_to > @asOf)';
     const rows = this.db
       .prepare(
         `${SELECT} WHERE tier = 'durable' AND erased_at IS NULL AND ${validity}
@@ -182,6 +189,21 @@ export class FactsRepo {
     const erased = includeErased ? '' : 'WHERE erased_at IS NULL';
     const rows = this.db.prepare(`${SELECT} ${erased} ORDER BY id`).all() as RawRow[];
     return rows.map(toRow);
+  }
+
+  // Physical erase: content columns nulled, id and predicate kept for lineage. Returns ids changed.
+  eraseByIds(ids: readonly number[], atSession: number): number[] {
+    const stmt = this.db.prepare(
+      'UPDATE facts SET object_text = NULL, object_entity_id = NULL, quote = NULL, erased_at = ? WHERE id = ? AND erased_at IS NULL',
+    );
+    const erased: number[] = [];
+    for (const id of ids) if (stmt.run(atSession, id).changes > 0) erased.push(id);
+    return erased;
+  }
+
+  // Overwrite quote and object text of one row. Used to strip a mention while keeping the fact.
+  rewriteText(id: number, objectText: string | null, quote: string | null): void {
+    this.db.prepare('UPDATE facts SET object_text = ?, quote = ? WHERE id = ?').run(objectText, quote, id);
   }
 
   // Ids of non-erased rows whose object or quote contains any needle, case-insensitive.
