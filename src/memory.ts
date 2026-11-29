@@ -3,13 +3,15 @@
 import { dbPathForUser } from './config.js';
 import { CallsRepo, type CostReport } from './db/calls.repo.js';
 import { openDb, resetDb, type Db } from './db/connection.js';
-import { EntitiesRepo } from './db/entities.repo.js';
+import { DeletionsRepo, type DeletionRow } from './db/deletions.repo.js';
+import { EntitiesRepo, type EntityRow } from './db/entities.repo.js';
 import { FactsRepo, type FactRow } from './db/facts.repo.js';
 import { TurnsRepo } from './db/turns.repo.js';
 import { audit, forget, type ForgetContext } from './forget/forget.js';
-import { ingestSession, type Repos } from './ingest/ingestSession.js';
+import { ingestMany, ingestSession, type Repos } from './ingest/ingestSession.js';
 import type { LlmClient } from './llm/client.js';
 import { ask, type AskOptions } from './recall/ask.js';
+import { asksAboutForgetting, describeDeletions } from './recall/deletions.js';
 import { renderProfile, renderSession } from './render.js';
 import type { Answer, AuditReport, ForgetReport, ForgetTarget, IngestReport, SessionInput } from './types.js';
 
@@ -23,6 +25,7 @@ export class Memory {
 
   private readonly db: Db;
   private readonly repos: Repos;
+  private readonly deletions: DeletionsRepo;
 
   constructor(private readonly options: MemoryOptions) {
     this.db = openDb(options.dbPath);
@@ -32,23 +35,39 @@ export class Memory {
       turns: new TurnsRepo(this.db),
       calls: new CallsRepo(this.db),
     };
+    this.deletions = new DeletionsRepo(this.db);
   }
 
   // Store one session: taint, extract, validate, resolve, store. One model call at most.
   // A "forget ..." request inside the session runs the full erase-and-audit path.
   ingest(session: SessionInput): Promise<IngestReport> {
-    const onForget = (target: ForgetTarget, atSession: number): ForgetReport => this.forget(target, { atSession });
-    return ingestSession(this.repos, this.options.llm, session, onForget);
+    return ingestSession(this.repos, this.options.llm, session, this.onForget());
+  }
+
+  // Many sessions at once: extraction runs in parallel, storing stays in session order.
+  ingestMany(sessions: readonly SessionInput[], opts: { concurrency?: number } = {}): Promise<IngestReport[]> {
+    return ingestMany(this.repos, this.options.llm, sessions, this.onForget(), opts.concurrency);
   }
 
   // Classify, closed-world select, cited answer. Unknown people or roles abstain with no answer call.
+  // A question about what has been forgotten is answered from the deletion log, in code, without a name.
   ask(question: string, opts: AskOptions = {}): Promise<Answer> {
+    if (asksAboutForgetting(question)) return Promise.resolve(describeDeletions(this.deletions.all()));
     return ask(this.repos, this.options.llm, question, opts);
   }
 
   // Physical erase, strip, redact, then self-audit. No model call. Ids only in the report.
+  // The deletion is recorded by kind and counts, so "did I ask you to forget someone" can be answered without a name.
   forget(target: ForgetTarget, opts: { atSession?: number } = {}): ForgetReport {
-    return forget(this.forgetContext(opts.atSession), target);
+    const context = this.forgetContext(opts.atSession);
+    const report = forget(context, target);
+    if (report.erasedFacts.length > 0 || report.entityIds.length === 1) this.deletions.record(target, report, context.atSession);
+    return report;
+  }
+
+  // What has been forgotten so far, as kinds and counts. Never names.
+  deletionsLog(): DeletionRow[] {
+    return this.deletions.all();
   }
 
   // Scan every text column and the summary for a name. Used to prove a forget, or to find a leak.
@@ -78,6 +97,10 @@ export class Memory {
     return this.repos.turns.hasSession(index);
   }
 
+  latestSession(): number {
+    return this.repos.turns.latestSession() ?? 0;
+  }
+
   // Read-only view for adapters and tests.
   facts(includeErased = false): FactRow[] {
     return this.repos.facts.all(includeErased);
@@ -87,6 +110,10 @@ export class Memory {
     return this.repos.entities.nameOf(entityId);
   }
 
+  entities(): EntityRow[] {
+    return this.repos.entities.all(true);
+  }
+
   // Escape hatch for the fixture loader and tests only.
   rawDb(): Db {
     return this.db;
@@ -94,6 +121,10 @@ export class Memory {
 
   close(): void {
     this.db.close();
+  }
+
+  private onForget(): (target: ForgetTarget, atSession: number) => ForgetReport {
+    return (target, atSession) => this.forget(target, { atSession });
   }
 
   private forgetContext(atSession?: number): ForgetContext {
