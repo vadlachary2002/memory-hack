@@ -37,8 +37,10 @@ export function storeCandidate(
   const reason = gate(candidate);
   if (reason !== undefined) return { kind: 'rejected', reason };
   const attrKey = candidate.attrKey ?? undefined;
+  // A fact about someone in the user's life ("my brother works at TCS") has that person as its subject.
+  const subjectId = subjectFor(entities, userId, candidate);
   if (candidate.ended) {
-    const ids = facts.closeOpen(userId, candidate.predicate, sessionIdx, {
+    const ids = facts.closeOpen(subjectId, candidate.predicate, sessionIdx, {
       objectText: candidate.object,
       objectEntityId,
       attrKey,
@@ -49,7 +51,7 @@ export function storeCandidate(
     return { kind: 'closed', ids };
   }
   const result = facts.insert({
-    subjectEntityId: userId,
+    subjectEntityId: subjectId,
     predicate: candidate.predicate,
     attrKey,
     objectText: candidate.object,
@@ -62,4 +64,15 @@ export function storeCandidate(
   if (result.noop) return { kind: 'noop', id: result.id };
   markSupersededFormer(entities, facts, result.superseded, candidate.predicate, objectEntityId);
   return { kind: 'stored', id: result.id, superseded: result.superseded };
+}
+
+const SELF = /^(me|myself|i|we|us|user|the user)$/i;
+
+// The user, or a person the user has already introduced through a relationship. Anything else
+// ("Priya and I", "my manager", a stranger) falls back to the user: no entity is ever created from "about",
+// so a careless model cannot plant a second row carrying someone's name.
+export function subjectFor(entities: EntitiesRepo, userId: number, candidate: Candidate): number {
+  const about = candidate.about.trim().replace(/^my\s+/i, '');
+  if (about === '' || SELF.test(about) || /\s(and|&)\s/i.test(about)) return userId;
+  return entities.byName(about)?.id ?? userId;
 }

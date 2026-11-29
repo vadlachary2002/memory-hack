@@ -5,8 +5,8 @@ import { z } from 'zod';
 import { startServer } from './adapters/http.js';
 import { dbPath } from './config.js';
 import { FixtureSchema, loadFixture } from './fixture.js';
-import { AnthropicClient } from './llm/anthropic.js';
-import type { LlmClient } from './llm/client.js';
+import { GeminiClient } from './llm/gemini.js';
+import { createClient, keyFor } from './llm/provider.js';
 import { Memory } from './memory.js';
 import { renderLine } from './render.js';
 import { SessionInputSchema } from './types.js';
@@ -14,13 +14,16 @@ import { SessionInputSchema } from './types.js';
 const USAGE = `usage:
   cli reset                            drop and recreate the database
   cli load <fixture.json>              replay a hand-written fact fixture (no model)
-  cli ingest <sessions.json> [--until N]  ingest sessions through extraction (model call per session)
+  cli ingest <sessions.json> [--until N] [--concurrency N]  ingest sessions (one model call each, N in parallel)
+  cli say "<message>"                  send one chat message as a new session (model call)
   cli facts                            list every fact row, erased included
+  cli entities                         list every entity with aliases and roles, erased included
   cli ask "<question>" [--at N]        answer from memory as of session N (two model calls at most)
   cli summary [session]                render the profile, or one session
   cli forget "<name or relation>"     erase a person (name, alias, or words like "my ex") and self-audit
   cli audit "<name>"                   scan every text column for a name; passes when nothing is found
   cli cost                             model calls and spend so far
+  cli models                           list the Gemini model ids your GEMINI_API_KEY can use
   cli serve [--port N]                 HTTP adapter: POST /ingest /ask /forget /reset, GET /summary /audit /cost
 set TRACE=1 to print one line per decision`;
 
@@ -31,7 +34,7 @@ main(process.argv.slice(2)).catch((error: unknown) => fail(error instanceof Erro
 
 async function main(args: readonly string[]): Promise<void> {
   const [command, arg, ...rest] = args;
-  const memory = new Memory({ dbPath: dbPath(), llm: lazyClient() });
+  const memory = new Memory({ dbPath: dbPath(), llm: createClient() });
   const nameOf = (id: number): string => memory.nameOf(id);
 
   switch (command) {
@@ -55,9 +58,11 @@ async function main(args: readonly string[]): Promise<void> {
       );
       const skipped = sessions.filter((session) => memory.hasSession(session.index)).map((session) => session.index);
       if (skipped.length > 0) console.log(`skipping ${skipped.length} session(s) already ingested: s${skipped[0]}..s${skipped[skipped.length - 1]}`);
-      for (const session of sessions) {
-        if (memory.hasSession(session.index)) continue;
-        const report = await memory.ingest(session);
+      const fresh = sessions.filter((session) => !memory.hasSession(session.index));
+      const concurrency = optionValue(rest, '--concurrency') ?? 4;
+      const started = Date.now();
+      const reports = await memory.ingestMany(fresh, { concurrency });
+      for (const report of reports) {
         const rejected = report.rejected.map((item) => `${item.reason}: ${item.candidate}`).join('; ');
         const forgotten = report.forgotten
           .map((item) => `entities ${item.entityIds.join(',') || '-'} erased ${item.erasedFacts.length} stripped ${item.strippedFacts.length} redacted ${item.redactedTurns.length} scan ${item.scanClean ? 'clean' : 'HITS'}`)
@@ -68,6 +73,18 @@ async function main(args: readonly string[]): Promise<void> {
             (forgotten === '' ? '' : `\n  FORGET ${forgotten}`),
         );
       }
+      console.log(`${reports.length} session(s) in ${((Date.now() - started) / 1000).toFixed(1)}s, concurrency ${concurrency}`);
+      return;
+    }
+    case 'say': {
+      if (arg === undefined) return fail('say needs a message');
+      const index = memory.latestSession() + 1;
+      const report = await memory.ingest({ index, turns: [{ role: 'user', text: arg }] });
+      const facts = report.stored.map((id) => memory.facts(true).find((fact) => fact.id === id)).filter((fact) => fact !== undefined);
+      console.log(`s${index}: stored ${report.stored.length}, superseded ${report.superseded.length}, tainted ${report.tainted}, forgotten ${report.forgotten.length}, cost $${report.cost.toFixed(4)}`);
+      for (const fact of facts) console.log(`  + ${renderLine(fact, nameOf)}`);
+      for (const item of report.rejected) console.log(`  rejected ${item.reason}: ${item.candidate}`);
+      for (const item of report.forgotten) console.log(`  FORGET entities ${item.entityIds.join(',') || '-'} erased ${item.erasedFacts.length} scan ${item.scanClean ? 'clean' : 'HITS'}`);
       return;
     }
     case 'ask': {
@@ -84,6 +101,13 @@ async function main(args: readonly string[]): Promise<void> {
       for (const fact of memory.facts(true)) {
         const state = fact.erasedAt !== null ? 'erased' : fact.validTo === null ? 'open' : 'closed';
         console.log(`${String(fact.id).padStart(3)} ${state.padEnd(6)} ${fact.tier.padEnd(7)} ${renderLine(fact, nameOf)}`);
+      }
+      return;
+    }
+    case 'entities': {
+      for (const entity of memory.entities()) {
+        const state = entity.erasedAt !== null ? `erased@${entity.erasedAt}` : 'live';
+        console.log(`${String(entity.id).padStart(3)} ${state.padEnd(10)} ${entity.type.padEnd(6)} ${entity.canonicalName ?? '[redacted]'}  aliases [${entity.aliases.join(', ')}]  roles [${entity.roles.join(', ')}]`);
       }
       return;
     }
@@ -116,6 +140,12 @@ async function main(args: readonly string[]): Promise<void> {
       console.log(`listening on port ${typeof address === 'object' && address !== null ? address.port : port}`);
       return;
     }
+    case 'models': {
+      const key = keyFor('gemini');
+      if (key === undefined) return fail('GEMINI_API_KEY is not set');
+      for (const name of await new GeminiClient(key).listModels()) console.log(name);
+      return;
+    }
     case 'cost': {
       const report = memory.cost();
       for (const [purpose, cost] of Object.entries(report.byPurpose)) {
@@ -127,20 +157,6 @@ async function main(args: readonly string[]): Promise<void> {
     default:
       return fail(USAGE);
   }
-}
-
-// The Anthropic client is created on first use so offline commands never need a key.
-function lazyClient(): LlmClient {
-  let real: LlmClient | undefined;
-  return {
-    structured(request) {
-      if (real === undefined) {
-        if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set (put it in .env or the environment)');
-        real = new AnthropicClient();
-      }
-      return real.structured(request);
-    },
-  };
 }
 
 function loadFixtureInto(memory: Memory, fixture: z.infer<typeof FixtureSchema>): string {

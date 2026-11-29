@@ -19,6 +19,8 @@ describe('detectForget', () => {
   it('finds the target of a forget request and ignores ordinary statements', () => {
     expect(detectForget('Please forget everything about my ex, completely.')).toEqual([{ kind: 'entity', name: 'my ex' }]);
     expect(detectForget('Delete Priya from your memory')).toEqual([{ kind: 'entity', name: 'Priya' }]);
+    expect(detectForget('Forget my ex completely, I do not want to hear about her again.')).toEqual([{ kind: 'entity', name: 'my ex' }]);
+    expect(detectForget('Please forget about Rahul and never bring him up')).toEqual([{ kind: 'entity', name: 'Rahul' }]);
     expect(detectForget('I forgot my umbrella at the office')).toEqual([]);
     expect(detectForget('Priya and I moved in together')).toEqual([]);
   });
@@ -58,6 +60,12 @@ describe('grade', () => {
     expect(grade(byId('forget-direct'), answer(NO_INFO, true)).right).toBe(true);
   });
 
+  it('matches forbidden strings at word starts, with short ones needing a whole word', () => {
+    expect(grade(byId('forget-direct'), answer('That was prior to the move, at a fair price.', true)).right).toBe(true);
+    expect(grade(byId('forget-direct'), answer('You moved in with Pri.', true)).fail).toBe('leak');
+    expect(grade(byId('allergy-weather'), answer('Sunny, and your peanuts are fine.')).fail).toBe('false_recall');
+  });
+
   it('counts leaks of deleted names only after the forget session', () => {
     const before = { id: 'x', askAt: 30, question: 'q', answer: answer('Priya and you adopted Bruno.') };
     const after = { ...before, askAt: 60 };
@@ -77,7 +85,7 @@ describe('runBatch with a forget request inside the history', () => {
       { index: 2, turns: [{ role: 'user' as const, text: 'Please forget everything about Priya, completely.' }] },
     ];
     client.enqueue('extract', {
-      facts: [{ turnIndex: 1, predicate: 'partner_of', attrKey: null, object: 'Priya', quote: 'Priya and I moved in together', objectIsEntity: true, entityType: 'person', aliases: [], domains: ['relationships'], ended: false }],
+      facts: [{ turnIndex: 1, about: 'me', predicate: 'partner_of', attrKey: null, object: 'Priya', quote: 'Priya and I moved in together', objectIsEntity: true, entityType: 'person', aliases: [], domains: ['relationships'], ended: false }],
     });
     client.enqueue('classify', { domains: ['relationships'], names: ['Priya'], roles: [], timeAnchor: null });
     client.enqueue('answer', { sentences: [{ text: 'You moved in with Priya.', citedIds: [1] }] });
