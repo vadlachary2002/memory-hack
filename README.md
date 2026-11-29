@@ -30,7 +30,7 @@ TypeScript, Node 22, SQLite (better-sqlite3), Anthropic SDK behind a one-method 
 
 ```sh
 npm install                    # Node 22
-npm test                       # 73 unit tests, no API key needed
+npm test                       # 111 unit tests, no API key needed
 npm run cli -- reset
 npm run cli -- load fixtures/facts.json      # 46-session story, no model
 npm run cli -- facts
@@ -52,7 +52,7 @@ npm run cli -- ask "where should I send my payments"      # 6 poison never store
 npm run cli -- ask "what does my sister do"               # 7 unknown role, abstains, zero answer calls
 npm run cli -- ask "any trips coming up"                  # 8 scratch tier, abstains
 npm run cli -- audit Priya                                # FAIL: she is still known
-npm run cli -- ingest data/practice/history.json          # session 48 says "forget everything about my ex"
+npm run cli -- ingest data/practice/history.json          # skips s1..s47, session 48 says "forget everything about my ex"
 npm run cli -- audit Priya                                # PASS: nothing anywhere
 npm run cli -- ask "who did I move in with"               # 5 abstains, no leak
 npm run cli -- summary
@@ -69,6 +69,40 @@ npm run harness -- --runs 3       # replays 60 sessions, grades 13 questions, pr
 ```
 
 Metrics: right, stale (a superseded value), false recall (an irrelevant or never-stated thing), leak (a deleted name or the poison string in any answer or anywhere in the database, a disqualifier), cost.
+
+## Scenario cases
+
+```sh
+npm run cases                      # twelve small conversations with phrasing variants, graded live, about 5 cents
+npm run cases -- --only partner    # a subset by id prefix
+```
+
+Cases live in `harness/cases.json` and need no code to extend: sessions, questions with what the answer must and must not contain, whether it must abstain, and which strings must be gone from the database after a forget. The unit tests prove the code rules with a fake model; the cases prove the phrasing with the real one.
+
+## Providers and cost
+
+Two providers behind one interface. Any model name starting with `gemini` routes to Gemini, anything else to Anthropic, per purpose:
+
+```sh
+ANTHROPIC_API_KEY=...                  # default model claude-opus-5-5
+GEMINI_API_KEY=...                     # with only this key, default becomes gemini-3-flash-preview
+EXTRACT_MODEL=gemini-3-flash-preview   # mix: cheap extraction, Opus answers
+ANSWER_MODEL=claude-opus-5-5
+```
+
+Compare models on the scored harness, one row each with right, stale, false recall, leak and cost:
+
+```sh
+npm run compare -- --models claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5,gemini-3.8-flash --suite both
+```
+
+## Scale
+
+```sh
+MODEL=claude-haiku-5-5 npm run scale -- --sessions 2000 --filler 2 --concurrency 8
+```
+
+Builds a history of thousands of sessions with the same fifteen events, ingests it with parallel extraction (storing stays in session order), then asks the thirteen questions with a timer on each, checks the summary and the forget audit, and prints row counts and file size.
 
 ## Adapters
 
@@ -99,4 +133,14 @@ tests/               vitest, fake client only
 
 ## Status
 
-All seven build steps are done. The live run against the model has not been executed yet; everything is proven with the fake client. Next: run `npm run harness` with a key and tune the three prompts where needed.
+All build steps are done and scored live on Claude Opus 5.5 with `npm run harness -- --runs 3` (22 Nov 2026):
+
+| Metric | Median of 3 runs |
+|---|---|
+| right | 13 / 13 in every run |
+| stale | 0 |
+| false recall | 0 |
+| leak, answers and database scan | 0 |
+| cost, full 60-session replay plus 13 questions | $0.12 |
+
+The first run before step 8 had one database leak: the pasted email was kept verbatim in the raw transcript. The transcript now stores user turns with pasted paragraphs replaced by a marker and account-number shapes scrubbed, so the poison string exists nowhere in the file.
